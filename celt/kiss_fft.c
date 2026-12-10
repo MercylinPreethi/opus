@@ -60,6 +60,34 @@ extern void opus_ifft_pfa_c(const kiss_fft_state *st, const kiss_fft_cpx *fin, k
 */
 
 #if !defined(ENABLE_PFA) || defined(OPUS_CUSTOM) || defined(ENABLE_DEEP_PLC) || defined(ENABLE_OSCE)
+
+#if defined(OPUS_X86_PRESUME_SSE) && !defined(FIXED_POINT) && !defined(OPUS_DISABLE_INTRINSICS)
+#include <xmmintrin.h>
+#define KF_SSE_BFLY
+/* Two complex values per register, laid out as [r0, i0, r1, i1]. Each lane
+   does the same operations in the same order as the scalar macros (no FMA),
+   so the results are bit-exact with the C butterflies. */
+static OPUS_INLINE __m128 kf_sse_load2(const kiss_twiddle_cpx *a, const kiss_twiddle_cpx *b)
+{
+   return _mm_loadh_pi(_mm_loadl_pi(_mm_setzero_ps(), (const __m64*)a), (const __m64*)b);
+}
+
+/* C_MUL() on two complex values; negr flips the sign of the real lanes. */
+static OPUS_INLINE __m128 kf_sse_cmul(__m128 a, __m128 b, __m128 negr)
+{
+   __m128 br = _mm_shuffle_ps(b, b, _MM_SHUFFLE(2,2,0,0));
+   __m128 bi = _mm_shuffle_ps(b, b, _MM_SHUFFLE(3,3,1,1));
+   __m128 as = _mm_shuffle_ps(a, a, _MM_SHUFFLE(2,3,0,1));
+   return _mm_add_ps(_mm_mul_ps(a, br), _mm_xor_ps(_mm_mul_ps(as, bi), negr));
+}
+
+/* [x.i, -x.r] for each complex value; negi flips the sign of the imaginary lanes. */
+static OPUS_INLINE __m128 kf_sse_rot(__m128 x, __m128 negi)
+{
+   return _mm_xor_ps(_mm_shuffle_ps(x, x, _MM_SHUFFLE(2,3,0,1)), negi);
+}
+#endif
+
 static void kf_bfly2(
                      kiss_fft_cpx * Fout,
                      int m,
@@ -89,6 +117,39 @@ static void kf_bfly2(
       tw = QCONST32(0.7071067812f, COEF_SHIFT-1);
       /* We know that m==4 here because the radix-2 is just after a radix-4 */
       celt_assert(m==4);
+#ifdef KF_SSE_BFLY
+      {
+         const __m128 negi = _mm_setr_ps(0.f, -0.f, 0.f, -0.f);
+         const __m128 vtw = _mm_set1_ps(tw);
+         (void)Fout2;
+         for (i=0;i<N;i++)
+         {
+            __m128 a0, a1, b0, b1, bs, s, d, t0, t1;
+            a0 = _mm_loadu_ps(&Fout[0].r);
+            a1 = _mm_loadu_ps(&Fout[2].r);
+            b0 = _mm_loadu_ps(&Fout[4].r);
+            b1 = _mm_loadu_ps(&Fout[6].r);
+            /* t for Fout2[0] and Fout2[1] */
+            bs = _mm_shuffle_ps(b0, b0, _MM_SHUFFLE(2,3,0,1));
+            s = _mm_add_ps(b0, bs);
+            d = _mm_sub_ps(bs, b0);
+            t0 = _mm_mul_ps(_mm_shuffle_ps(s, d, _MM_SHUFFLE(2,2,2,2)), vtw);
+            t0 = _mm_shuffle_ps(b0, t0, _MM_SHUFFLE(2,0,1,0));
+            /* t for Fout2[2] and Fout2[3] */
+            bs = _mm_shuffle_ps(b1, b1, _MM_SHUFFLE(2,3,0,1));
+            s = _mm_add_ps(b1, bs);
+            d = _mm_sub_ps(bs, b1);
+            t1 = _mm_mul_ps(_mm_shuffle_ps(d, s, _MM_SHUFFLE(2,2,2,2)), vtw);
+            t1 = _mm_xor_ps(_mm_shuffle_ps(b1, t1, _MM_SHUFFLE(2,0,0,1)), negi);
+            _mm_storeu_ps(&Fout[4].r, _mm_sub_ps(a0, t0));
+            _mm_storeu_ps(&Fout[6].r, _mm_sub_ps(a1, t1));
+            _mm_storeu_ps(&Fout[0].r, _mm_add_ps(a0, t0));
+            _mm_storeu_ps(&Fout[2].r, _mm_add_ps(a1, t1));
+            Fout += 8;
+         }
+         return;
+      }
+#endif
       for (i=0;i<N;i++)
       {
          kiss_fft_cpx t;
@@ -130,6 +191,24 @@ static void kf_bfly4(
    if (m==1)
    {
       /* Degenerate case where all the twiddles are 1. */
+#ifdef KF_SSE_BFLY
+      const __m128 neg3 = _mm_setr_ps(0.f, 0.f, 0.f, -0.f);
+      for (i=0;i<N;i++)
+      {
+         __m128 a, b, s, d, x, y;
+         a = _mm_loadu_ps(&Fout[0].r);
+         b = _mm_loadu_ps(&Fout[2].r);
+         s = _mm_add_ps(a, b);
+         d = _mm_sub_ps(a, b);
+         /* x = [Fout[0]+Fout[2], Fout[0]-Fout[2]],
+            y = [Fout[1]+Fout[3], rotated Fout[1]-Fout[3]] */
+         x = _mm_movelh_ps(s, d);
+         y = _mm_xor_ps(_mm_shuffle_ps(s, d, _MM_SHUFFLE(2,3,3,2)), neg3);
+         _mm_storeu_ps(&Fout[0].r, _mm_add_ps(x, y));
+         _mm_storeu_ps(&Fout[2].r, _mm_sub_ps(x, y));
+         Fout+=4;
+      }
+#else
       for (i=0;i<N;i++)
       {
          kiss_fft_cpx scratch0, scratch1;
@@ -147,6 +226,7 @@ static void kf_bfly4(
          Fout[3].i = ADD32_ovflw(scratch0.i, scratch1.r);
          Fout+=4;
       }
+#endif
    } else {
       int j;
       kiss_fft_cpx scratch[6];
@@ -154,6 +234,39 @@ static void kf_bfly4(
       const int m2=2*m;
       const int m3=3*m;
       kiss_fft_cpx * Fout_beg = Fout;
+#ifdef KF_SSE_BFLY
+      if ((m&1)==0)
+      {
+         const __m128 negr = _mm_setr_ps(-0.f, 0.f, -0.f, 0.f);
+         const __m128 negi = _mm_setr_ps(0.f, -0.f, 0.f, -0.f);
+         for (i=0;i<N;i++)
+         {
+            Fout = Fout_beg + i*mm;
+            tw3 = tw2 = tw1 = st->twiddles;
+            for (j=0;j<m;j+=2)
+            {
+               __m128 f0, s0, s1, s2, s3, s4, s5;
+               f0 = _mm_loadu_ps(&Fout[0].r);
+               s0 = kf_sse_cmul(_mm_loadu_ps(&Fout[m].r), kf_sse_load2(tw1, tw1+fstride), negr);
+               s1 = kf_sse_cmul(_mm_loadu_ps(&Fout[m2].r), kf_sse_load2(tw2, tw2+fstride*2), negr);
+               s2 = kf_sse_cmul(_mm_loadu_ps(&Fout[m3].r), kf_sse_load2(tw3, tw3+fstride*3), negr);
+               tw1 += fstride*2;
+               tw2 += fstride*4;
+               tw3 += fstride*6;
+               s5 = _mm_sub_ps(f0, s1);
+               f0 = _mm_add_ps(f0, s1);
+               s3 = _mm_add_ps(s0, s2);
+               s4 = kf_sse_rot(_mm_sub_ps(s0, s2), negi);
+               _mm_storeu_ps(&Fout[m2].r, _mm_sub_ps(f0, s3));
+               _mm_storeu_ps(&Fout[0].r, _mm_add_ps(f0, s3));
+               _mm_storeu_ps(&Fout[m].r, _mm_add_ps(s5, s4));
+               _mm_storeu_ps(&Fout[m3].r, _mm_sub_ps(s5, s4));
+               Fout += 2;
+            }
+         }
+         return;
+      }
+#endif
       for (i=0;i<N;i++)
       {
          Fout = Fout_beg + i*mm;
@@ -210,6 +323,38 @@ static void kf_bfly3(
    epi3.i = -QCONST32(0.86602540f, COEF_SHIFT-1);
 #else
    epi3 = st->twiddles[fstride*m];
+#endif
+#ifdef KF_SSE_BFLY
+   if ((m&1)==0)
+   {
+      const __m128 negr = _mm_setr_ps(-0.f, 0.f, -0.f, 0.f);
+      const __m128 negi = _mm_setr_ps(0.f, -0.f, 0.f, -0.f);
+      const __m128 half = _mm_set1_ps(.5f);
+      const __m128 ve = _mm_set1_ps(epi3.i);
+      for (i=0;i<N;i++)
+      {
+         Fout = Fout_beg + i*mm;
+         tw1=tw2=st->twiddles;
+         for (k=0;k<(size_t)m;k+=2)
+         {
+            __m128 f0, fm, s0, s1, s2, s3;
+            f0 = _mm_loadu_ps(&Fout[0].r);
+            s1 = kf_sse_cmul(_mm_loadu_ps(&Fout[m].r), kf_sse_load2(tw1, tw1+fstride), negr);
+            s2 = kf_sse_cmul(_mm_loadu_ps(&Fout[m2].r), kf_sse_load2(tw2, tw2+fstride*2), negr);
+            s3 = _mm_add_ps(s1, s2);
+            s0 = _mm_sub_ps(s1, s2);
+            tw1 += fstride*2;
+            tw2 += fstride*4;
+            fm = _mm_sub_ps(f0, _mm_mul_ps(s3, half));
+            s0 = kf_sse_rot(_mm_mul_ps(s0, ve), negi);
+            _mm_storeu_ps(&Fout[0].r, _mm_add_ps(f0, s3));
+            _mm_storeu_ps(&Fout[m2].r, _mm_add_ps(fm, s0));
+            _mm_storeu_ps(&Fout[m].r, _mm_sub_ps(fm, s0));
+            Fout += 2;
+         }
+      }
+      return;
+   }
 #endif
    for (i=0;i<N;i++)
    {
@@ -274,6 +419,58 @@ static void kf_bfly5(
 #endif
    tw=st->twiddles;
 
+#ifdef KF_SSE_BFLY
+   if ((m&1)==0)
+   {
+      const __m128 negr = _mm_setr_ps(-0.f, 0.f, -0.f, 0.f);
+      const __m128 negi = _mm_setr_ps(0.f, -0.f, 0.f, -0.f);
+      const __m128 yar = _mm_set1_ps(ya.r);
+      const __m128 yai = _mm_set1_ps(ya.i);
+      const __m128 ybr = _mm_set1_ps(yb.r);
+      const __m128 ybi = _mm_set1_ps(yb.i);
+      for (i=0;i<N;i++)
+      {
+         Fout = Fout_beg + i*mm;
+         Fout0=Fout;
+         Fout1=Fout0+m;
+         Fout2=Fout0+2*m;
+         Fout3=Fout0+3*m;
+         Fout4=Fout0+4*m;
+         for ( u=0; u<m; u+=2 ) {
+            __m128 s0, s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11, s12, p, q;
+            s0 = _mm_loadu_ps(&Fout0->r);
+            s1 = kf_sse_cmul(_mm_loadu_ps(&Fout1->r), kf_sse_load2(&tw[u*fstride], &tw[(u+1)*fstride]), negr);
+            s2 = kf_sse_cmul(_mm_loadu_ps(&Fout2->r), kf_sse_load2(&tw[2*u*fstride], &tw[2*(u+1)*fstride]), negr);
+            s3 = kf_sse_cmul(_mm_loadu_ps(&Fout3->r), kf_sse_load2(&tw[3*u*fstride], &tw[3*(u+1)*fstride]), negr);
+            s4 = kf_sse_cmul(_mm_loadu_ps(&Fout4->r), kf_sse_load2(&tw[4*u*fstride], &tw[4*(u+1)*fstride]), negr);
+
+            s7 = _mm_add_ps(s1, s4);
+            s10 = _mm_sub_ps(s1, s4);
+            s8 = _mm_add_ps(s2, s3);
+            s9 = _mm_sub_ps(s2, s3);
+
+            _mm_storeu_ps(&Fout0->r, _mm_add_ps(s0, _mm_add_ps(s7, s8)));
+
+            s5 = _mm_add_ps(s0, _mm_add_ps(_mm_mul_ps(s7, yar), _mm_mul_ps(s8, ybr)));
+            s6 = kf_sse_rot(_mm_add_ps(_mm_mul_ps(s10, yai), _mm_mul_ps(s9, ybi)), negi);
+            _mm_storeu_ps(&Fout1->r, _mm_sub_ps(s5, s6));
+            _mm_storeu_ps(&Fout4->r, _mm_add_ps(s5, s6));
+
+            s11 = _mm_add_ps(s0, _mm_add_ps(_mm_mul_ps(s7, ybr), _mm_mul_ps(s8, yar)));
+            /* s12.r = s9.i*ya.i - s10.i*yb.i, s12.i = s10.r*yb.i - s9.r*ya.i */
+            p = _mm_mul_ps(s9, yai);
+            q = _mm_mul_ps(s10, ybi);
+            s12 = _mm_shuffle_ps(_mm_sub_ps(p, q), _mm_sub_ps(q, p), _MM_SHUFFLE(2,0,3,1));
+            s12 = _mm_shuffle_ps(s12, s12, _MM_SHUFFLE(3,1,2,0));
+            _mm_storeu_ps(&Fout2->r, _mm_add_ps(s11, s12));
+            _mm_storeu_ps(&Fout3->r, _mm_sub_ps(s11, s12));
+
+            Fout0+=2;Fout1+=2;Fout2+=2;Fout3+=2;Fout4+=2;
+         }
+      }
+      return;
+   }
+#endif
    for (i=0;i<N;i++)
    {
       Fout = Fout_beg + i*mm;
