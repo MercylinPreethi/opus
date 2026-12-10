@@ -50,7 +50,42 @@
 #define M_PI 3.141592653
 #endif
 
+#if defined(OPUS_X86_PRESUME_SSE2) && !defined(FIXED_POINT) && !defined(OPUS_DISABLE_INTRINSICS)
+#include <emmintrin.h>
+#define ANALYSIS_SSE2
+#endif
+
 #ifndef DISABLE_FLOAT_API
+
+#ifdef ANALYSIS_SSE2
+/* Four lanes of fast_atan2f(), with the same operations in the same order;
+   the branches become selects so the result is bit-exact. */
+static OPUS_INLINE __m128 fast_atan2f_sse2(__m128 y, __m128 x)
+{
+   const __m128 sign = _mm_set1_ps(-0.f);
+   const __m128 pe = _mm_set1_ps((float)PI/2);
+   const __m128 ne = _mm_set1_ps(-((float)PI/2));
+   __m128 x2, y2, xy, sel, big, small, num, den, r, m;
+   x2 = _mm_mul_ps(x, x);
+   y2 = _mm_mul_ps(y, y);
+   xy = _mm_mul_ps(x, y);
+   /* x2<y2 selects -x*y*(y2 + cA*x2)/((y2 + cB*x2)*(y2 + cC*x2)),
+      otherwise x*y*(x2 + cA*y2)/((x2 + cB*y2)*(x2 + cC*y2)). */
+   sel = _mm_cmplt_ps(x2, y2);
+   big = _mm_or_ps(_mm_and_ps(sel, y2), _mm_andnot_ps(sel, x2));
+   small = _mm_or_ps(_mm_and_ps(sel, x2), _mm_andnot_ps(sel, y2));
+   num = _mm_mul_ps(_mm_mul_ps(_mm_xor_ps(x, _mm_and_ps(sel, sign)), y),
+         _mm_add_ps(big, _mm_mul_ps(_mm_set1_ps(0.43157974f), small)));
+   den = _mm_mul_ps(_mm_add_ps(big, _mm_mul_ps(_mm_set1_ps(0.67848403f), small)),
+         _mm_add_ps(big, _mm_mul_ps(_mm_set1_ps(0.08595542f), small)));
+   r = _mm_div_ps(num, den);
+   m = _mm_cmplt_ps(y, _mm_setzero_ps());
+   r = _mm_add_ps(r, _mm_or_ps(_mm_and_ps(m, ne), _mm_andnot_ps(m, pe)));
+   m = _mm_cmplt_ps(xy, _mm_setzero_ps());
+   r = _mm_sub_ps(r, _mm_andnot_ps(sel, _mm_or_ps(_mm_and_ps(m, ne), _mm_andnot_ps(m, pe))));
+   return _mm_andnot_ps(_mm_cmplt_ps(_mm_add_ps(x2, y2), _mm_set1_ps(1e-18f)), r);
+}
+#endif
 
 #define TRANSITION_PENALTY 10
 
@@ -567,7 +602,61 @@ static void tonality_analysis(TonalityAnalysisState *tonal, const CELTMode *celt
     }
 #endif
 
-    for (i=1;i<N2;i++)
+    i=1;
+#ifdef ANALYSIS_SSE2
+    {
+       const __m128 ka = _mm_set1_ps((float)(.5f/M_PI));
+       const __m128 kt = _mm_set1_ps(40.f*16.f*pi4);
+       const __m128 one = _mm_set1_ps(1.f);
+       const __m128 off = _mm_set1_ps(.015f);
+       const __m128 quarter = _mm_set1_ps(.25f);
+       const __m128 absmask = _mm_castsi128_ps(_mm_set1_epi32(0x7fffffff));
+       for (;i+3<N2;i+=4)
+       {
+          __m128 a, b, fr, fi, rr, ri;
+          __m128 angle, d_angle, d2_angle;
+          __m128 angle2, d_angle2, d2_angle2;
+          __m128 mod1, mod2, avg_mod, noise;
+          a = _mm_loadu_ps(&out[i].r);
+          b = _mm_loadu_ps(&out[i+2].r);
+          fr = _mm_shuffle_ps(a, b, _MM_SHUFFLE(2,0,2,0));
+          fi = _mm_shuffle_ps(a, b, _MM_SHUFFLE(3,1,3,1));
+          /* out[N-i] .. out[N-i-3], reversed. */
+          a = _mm_loadu_ps(&out[N-i-1].r);
+          b = _mm_loadu_ps(&out[N-i-3].r);
+          rr = _mm_shuffle_ps(a, b, _MM_SHUFFLE(0,2,0,2));
+          ri = _mm_shuffle_ps(a, b, _MM_SHUFFLE(1,3,1,3));
+
+          angle = _mm_mul_ps(ka, fast_atan2f_sse2(_mm_sub_ps(fi, ri), _mm_add_ps(fr, rr)));
+          d_angle = _mm_sub_ps(angle, _mm_loadu_ps(&A[i]));
+          d2_angle = _mm_sub_ps(d_angle, _mm_loadu_ps(&dA[i]));
+
+          angle2 = _mm_mul_ps(ka, fast_atan2f_sse2(_mm_sub_ps(rr, fr), _mm_add_ps(fi, ri)));
+          d_angle2 = _mm_sub_ps(angle2, angle);
+          d2_angle2 = _mm_sub_ps(d_angle2, d_angle);
+
+          mod1 = _mm_sub_ps(d2_angle, _mm_cvtepi32_ps(_mm_cvtps_epi32(d2_angle)));
+          noise = _mm_and_ps(mod1, absmask);
+          mod1 = _mm_mul_ps(mod1, mod1);
+          mod1 = _mm_mul_ps(mod1, mod1);
+
+          mod2 = _mm_sub_ps(d2_angle2, _mm_cvtepi32_ps(_mm_cvtps_epi32(d2_angle2)));
+          noise = _mm_add_ps(noise, _mm_and_ps(mod2, absmask));
+          mod2 = _mm_mul_ps(mod2, mod2);
+          mod2 = _mm_mul_ps(mod2, mod2);
+          _mm_storeu_ps(&noisiness[i], noise);
+
+          avg_mod = _mm_mul_ps(quarter, _mm_add_ps(_mm_add_ps(_mm_loadu_ps(&d2A[i]), mod1), _mm_add_ps(mod2, mod2)));
+          _mm_storeu_ps(&tonality[i], _mm_sub_ps(_mm_div_ps(one, _mm_add_ps(one, _mm_mul_ps(kt, avg_mod))), off));
+          _mm_storeu_ps(&tonality2[i], _mm_sub_ps(_mm_div_ps(one, _mm_add_ps(one, _mm_mul_ps(kt, mod2))), off));
+
+          _mm_storeu_ps(&A[i], angle2);
+          _mm_storeu_ps(&dA[i], d_angle2);
+          _mm_storeu_ps(&d2A[i], mod2);
+       }
+    }
+#endif
+    for (;i<N2;i++)
     {
        float X1r, X2r, X1i, X2i;
        float angle, d_angle, d2_angle;
